@@ -3,7 +3,7 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader
 from diffusers import DDPMScheduler
-from accelerate import Accelerator
+from accelerate import Accelerator, DistributedDataParallelKwargs
 from tqdm.auto import tqdm
 from torch.optim.swa_utils import AveragedModel
 from utils.visualize import visualize_grid_bh, save_video_bh, save_video_bh_gif, safe_dir, save_grid_mri, visualize_grid_mri
@@ -25,12 +25,9 @@ def train_idm(cfg):
     training_cfg = diffusion_cfg.pre_training
 
     batch_size = training_cfg.batch_size
-    frame_size, image_size = cfg.dataset.video.frames, cfg.dataset.video.resolution
-    latent_size = image_size // 2 ** (len(cfg.vae.model.down_block_types) - 1)
-    image_channels = cfg.vae.model.out_channels
-    latent_channels = cfg.vae.model.latent_channels
+    frame_size = cfg.dataset.video.frames
 
-    accelerator = Accelerator()
+    accelerator = Accelerator(kwargs_handlers=[DistributedDataParallelKwargs(find_unused_parameters=True)])
     dtype = torch.float32
     device = accelerator.device
     if accelerator.is_main_process and wandb_cfg.is_wandb:
@@ -58,14 +55,19 @@ def train_idm(cfg):
     )
     idm = idm.to(dtype)
     idm.set_attn_processor(AttnProcessor2_0())
-    epoch = max([int(file.stem.split('_')[-1]) for file in model_dir.glob("ema_vae_*.pth")])
-    vae = torch.load(model_dir / f"ema_vae_{epoch:04d}.pth")
-    vae = vae.to(dtype)
-    vae.set_attn_processor(AttnProcessor2_0())
-    print('Loading VAE model from epoch', epoch)
-    # freeze vae parameters
-    for param in vae.parameters():
-        param.requires_grad = False
+    if training_cfg.get("gradient_checkpointing", False):
+        idm.enable_gradient_checkpointing()
+    if cfg.get("vae", None) is not None:
+        epoch = max([int(file.stem.split('_')[-1]) for file in model_dir.glob("ema_vae_*.pth")])
+        vae = torch.load(model_dir / f"ema_vae_{epoch:04d}.pth")
+        vae = vae.to(dtype)
+        vae.set_attn_processor(AttnProcessor2_0())
+        print('Loading VAE model from epoch', epoch)
+        # freeze vae parameters
+        for param in vae.parameters():
+            param.requires_grad = False
+    else:
+        vae = None
     ema_idm = AveragedModel(idm, avg_fn=lambda avg_p, model_p, num_avg: (1 - training_cfg.ema_decay) * model_p + training_cfg.ema_decay * avg_p)
     print_model_size(idm)
 
@@ -81,7 +83,8 @@ def train_idm(cfg):
     optimizer = torch.optim.Adam(idm.parameters(), lr=training_cfg.lr)
     
     idm, optimizer, dataloader = accelerator.prepare(idm, optimizer, dataloader)
-    vae = vae.to(device)
+    if vae is not None:
+        vae = vae.to(device)
 
     print('+=========================================+')
     print('|  Start training Image Diffusion Model  |')
@@ -92,8 +95,11 @@ def train_idm(cfg):
         for images in progress_bar:
             images = images.to(dtype)
             with torch.no_grad():
-                latents = vae.encode(images).latent_dist.sample().detach()
-                latents = latents.view(batch_size, frame_size, latent_channels, latent_size, latent_size)
+                if vae is not None:
+                    latents = vae.encode(images).latent_dist.sample().detach()
+                    latents = latents.view(batch_size, frame_size, *latents.shape[1:])
+                else:
+                    latents = images.view(batch_size, frame_size, *images.shape[1:])
             noise = torch.randn_like(latents)
             timesteps = torch.randint(0, noise_scheduler.config.num_train_timesteps, (latents.shape[0],), device=device, dtype=torch.int64)
             noisy_latents = noise_scheduler.add_noise(latents, noise, timesteps)
@@ -109,7 +115,7 @@ def train_idm(cfg):
             optimizer.step()
 
             # Update EMA
-            ema_idm.update_parameters(idm)
+            ema_idm.update_parameters(accelerator.unwrap_model(idm))
 
             progress_bar.set_postfix({"loss": loss.item()})
             if accelerator.is_main_process and wandb_cfg.is_wandb:
@@ -120,3 +126,4 @@ def train_idm(cfg):
             accelerator.save(accelerator.unwrap_model(idm), model_dir / f"idm_{epoch:04d}.pth")
             accelerator.save(ema_idm.module, model_dir / f"ema_idm_{epoch:04d}.pth")
             accelerator.save(noise_scheduler, model_dir / f"scheduler.pth")
+        accelerator.wait_for_everyone()

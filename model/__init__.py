@@ -156,3 +156,36 @@ class SpatialTemporalDiffusionModel(LatentDiffusionModel):
         denoised = c_skip * z + c_out * noise_pred.to(source_dtype)
         return denoised
 
+
+
+@register_model(name='pixel_st_diffusion')
+class PixelSpatialTemporalDiffusionModel(SpatialTemporalDiffusionModel):
+    def __init__(self, vdm_or_path, scheduler_or_path, video_shape=(5, 3, 224, 160), device='cuda'):
+        LatentDiffusionModel.__init__(self)
+        self.device = device
+        if isinstance(vdm_or_path, str):
+            self.vdm = torch.load(vdm_or_path, map_location='cpu').to(device)
+            print('load vdm from path:', vdm_or_path)
+        else:
+            self.vdm = vdm_or_path.to(device)
+        if isinstance(scheduler_or_path, str):
+            scheduler = torch.load(scheduler_or_path, map_location='cpu')
+        else:
+            scheduler = scheduler_or_path
+
+        self.scheduler = VPScheduler(
+            num_steps=scheduler.config.num_train_timesteps,
+            beta_max=scheduler.config.beta_end * scheduler.config.num_train_timesteps,
+            beta_min=scheduler.config.beta_start * scheduler.config.num_train_timesteps,
+            epsilon=0,
+            beta_type=scheduler.config.beta_schedule,
+        )
+        self.video_shape = video_shape
+        self.latent_shape = video_shape
+        self.dtype = torch.float32
+
+    def encode(self, x0):
+        return x0
+
+    def decode(self, z0):
+        return z0

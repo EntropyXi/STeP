@@ -1,0 +1,55 @@
+test_idx: [205]
+save_metrics: true
+
+diffusion_wrapper:
+  name: pixel_st_diffusion
+  vdm_or_path: exps/finegrid_pixel_prior/models/ema_vdm_0019.pth
+  scheduler_or_path: exps/finegrid_pixel_prior/models/scheduler.pth
+  video_shape: [5, 3, 224, 160]
+
+dataset:
+  name: finegrid_video
+  root: /data2/user/zzx/datasets/finegrid_xyz_frames100_v1
+  split: test
+  frames: 5
+
+forward_operator:
+  name: finegrid
+  mask_path: /data2/user/zzx/dps-test-evaluations/finegrid-ema020000-haz-test-20261112_131937.igHNnl/missing99/fixed_mask.npz
+  height: 201
+  width: 151
+  num_visible: 304
+  sigma: 0.0
+
+sampler:
+  name: 'latent_daps'
+  annealing_scheduler_config:
+    name: 'edm'
+    num_steps: 20
+    sigma_max: 100
+    sigma_min: 1e-2
+    timestep: 'poly-7'
+
+  diffusion_scheduler_config:
+    name: 'edm'
+    num_steps: 20
+    sigma_min: 1e-5
+    timestep: 'poly-7'
+
+  mcmc_sampler_config:
+    prior_solver: 'exact'
+    mc_algo: 'hmc'
+    num_steps: 53
+    lr: 6.0e-4
+    tau: 0.03
+    lr_min_ratio: 0.011
+    momentum: 0.83
+
+  batch_consistency: False
+
+evaluator:
+  name: finegrid
+  normalizer_path: /data2/user/zzx/datasets/finegrid_xyz_frames100_v1/normalizer.json
+  center_offset: 2
+
+target_dir: exps/finegrid_pixel_recon

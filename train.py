@@ -8,18 +8,19 @@ import os
 
 @hydra.main(version_base="1.3", config_path="configs/training")
 def main(cfg):
-    vae_epoch = cfg.vae.training.num_epochs - 1
     idm_epoch = cfg.diffusion.pre_training.num_epochs - 1 
     vdm_epoch = cfg.diffusion.joint_training.num_epochs - 1 
     # check if the model checkpoint is available
     target_dir = Path(cfg.target_dir)
     model_dir = target_dir / 'models'
 
-    if not os.path.exists(model_dir / f"ema_vae_{vae_epoch:04d}.pth"):
-        train_vae(cfg) 
-    else:
-        print(f"Model checkpoint for VAE at epoch {vae_epoch} already exists")
-        print('Skip VAE training ...')
+    if cfg.get("vae", None) is not None:
+        vae_epoch = cfg.vae.training.num_epochs - 1
+        if not os.path.exists(model_dir / f"ema_vae_{vae_epoch:04d}.pth"):
+            train_vae(cfg) 
+        else:
+            print(f"Model checkpoint for VAE at epoch {vae_epoch} already exists")
+            print('Skip VAE training ...')
     if not os.path.exists(model_dir / f"ema_idm_{idm_epoch:04d}.pth"):
         train_idm(cfg)
     else:

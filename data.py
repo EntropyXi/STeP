@@ -289,5 +289,133 @@ class BlackHoleVideo(DiffusionData):
 
     def get_shape(self):
         return self.frames, 1, self.resolution, self.resolution
+def _load_finegrid_metadata(root_dir, split):
+    import json
+    cache = Path(root_dir)
+    manifest = json.loads((cache / 'manifest.json').read_text(encoding='utf-8'))
+    if (manifest.get('kind') != 'finegrid_xyz_frames' or manifest.get('format_version') != 1
+            or manifest.get('channels') != ['X', 'Y', 'Z']
+            or manifest.get('original_shape') != [201, 151]
+            or manifest.get('padded_shape') != [224, 160]):
+        raise ValueError(f'Unexpected finegrid manifest at {cache}')
+    source_ids = json.loads((cache / 'source_ids.json').read_text(encoding='utf-8'))
+    frame_ids = json.loads((cache / 'frame_ids.json').read_text(encoding='utf-8'))
+    splits = json.loads((cache / 'splits.json').read_text(encoding='utf-8'))
+    if split not in splits:
+        raise ValueError(f'Unknown finegrid split {split!r}; expected one of {list(splits)}')
+    normalizer = json.loads((cache / 'normalizer.json').read_text(encoding='utf-8'))
+    scale = float(normalizer['scale'])
+    if normalizer.get('method') != 'training_xyz_rms' or not np.isfinite(scale) or scale <= 0:
+        raise ValueError(f'Invalid finegrid normalizer at {cache}')
+    split_set = set(splits[split])
+    event_ids = [i for i, sid in enumerate(source_ids) if sid in split_set]
+    event_names = [source_ids[i] for i in event_ids]
+    if len(event_ids) != len(splits[split]):
+        raise ValueError(f'Finegrid split {split!r} does not match source_ids')
+    fields_path = cache / 'fields.npy'
+    fields = np.load(fields_path, mmap_mode='r', allow_pickle=False)
+    expected_shape = (len(source_ids), len(frame_ids), 201, 151, 3)
+    if fields.shape != expected_shape or fields.dtype != np.float32 or not fields.flags.c_contiguous:
+        raise ValueError(f'Expected C-order float32 {expected_shape} at {fields_path}, got {fields.shape} {fields.dtype}')
+    return fields_path, source_ids, frame_ids, event_ids, event_names, scale, expected_shape
 
-        
+
+class _FineGridBase(DiffusionData):
+    PADDING = (0, 9, 0, 23)
+
+    def __init__(self, root='/data2/user/zzx/datasets/finegrid_xyz_frames100_v1', split='train'):
+        super().__init__()
+        self.root = str(root)
+        self.split = split
+        (
+            self.fields_path,
+            self.source_ids,
+            self.frame_ids,
+            self.event_ids,
+            self.event_names,
+            self.scale,
+            self.expected_shape,
+        ) = _load_finegrid_metadata(self.root, split)
+        self.n_frames = len(self.frame_ids)
+        self._fields = None
+        self._fields_pid = None
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state['_fields'] = None
+        state['_fields_pid'] = None
+        return state
+
+    def _get_fields(self):
+        pid = os.getpid()
+        if self._fields is None or self._fields_pid != pid:
+            self._fields = np.load(self.fields_path, mmap_mode='r', allow_pickle=False)
+            self._fields_pid = pid
+        return self._fields
+
+    def _pad_and_check(self, arr, context):
+        if not np.isfinite(arr).all():
+            raise FloatingPointError(f'Non-finite finegrid values at {context}')
+        tensor = torch.from_numpy(arr)
+        return torch.nn.functional.pad(tensor, self.PADDING)
+
+
+@register_dataset('finegrid_image')
+class FineGridImage(_FineGridBase):
+    def __init__(self, root='/data2/user/zzx/datasets/finegrid_xyz_frames100_v1', split='train', length=None):
+        super().__init__(root=root, split=split)
+        total = len(self.event_ids) * self.n_frames
+        self.length = total if length is None else min(total, length)
+
+    def __len__(self):
+        return self.length
+
+    def __getitem__(self, idx):
+        if not 0 <= idx < len(self):
+            raise IndexError(f'FineGridImage index out of range: {idx}')
+        event_pos, frame_idx = divmod(idx, self.n_frames)
+        source_idx = self.event_ids[event_pos]
+        frame = self._get_fields()[source_idx, frame_idx]
+        arr = np.array(frame.transpose(2, 0, 1), dtype=np.float32, order='C', copy=True)
+        arr /= self.scale
+        return self._pad_and_check(arr, f'split={self.split}, event={self.source_ids[source_idx]}, frame={self.frame_ids[frame_idx]}')
+
+    def get_shape(self):
+        return 3, 224, 160
+
+
+@register_dataset('finegrid_video')
+class FineGridVideo(_FineGridBase):
+    def __init__(self, root='/data2/user/zzx/datasets/finegrid_xyz_frames100_v1', split='train', frames=5, length=None):
+        super().__init__(root=root, split=split)
+        if frames < 1 or frames % 2 == 0 or frames > self.n_frames:
+            raise ValueError(f'Expected odd frames in [1, {self.n_frames}], got {frames}')
+        self.frames = frames
+        self.radius = frames // 2
+        self.windows_per_event = self.n_frames - 2 * self.radius
+        total = len(self.event_ids) * self.windows_per_event
+        self.length = total if length is None else min(total, length)
+
+    def __len__(self):
+        return self.length
+
+    def window_index_for(self, source_id, center_frame_id):
+        event_pos = self.event_names.index(source_id)
+        frame_idx = self.frame_ids.index(center_frame_id)
+        if not self.radius <= frame_idx < self.n_frames - self.radius:
+            raise IndexError(f'Window centered at frame_id={center_frame_id} crosses event {source_id}')
+        return event_pos * self.windows_per_event + (frame_idx - self.radius)
+
+    def __getitem__(self, idx):
+        if not 0 <= idx < len(self):
+            raise IndexError(f'FineGridVideo index out of range: {idx}')
+        event_pos, win_pos = divmod(idx, self.windows_per_event)
+        center_idx = self.radius + win_pos
+        source_idx = self.event_ids[event_pos]
+        window = self._get_fields()[source_idx, center_idx - self.radius:center_idx + self.radius + 1]
+        arr = np.array(window.transpose(0, 3, 1, 2), dtype=np.float32, order='C', copy=True)
+        arr /= self.scale
+        return self._pad_and_check(arr, f'split={self.split}, event={self.source_ids[source_idx]}, center={self.frame_ids[center_idx]}')
+
+    def get_shape(self):
+        return self.frames, 3, 224, 160

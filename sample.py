@@ -7,6 +7,7 @@ from sampler import get_sampler
 from evaluate import get_evaluator
 from utils.visualize import save_video_bh, safe_dir, visualize_grid_bh
 from piq import psnr
+import json
 import hydra
 import wandb
 from omegaconf import OmegaConf
@@ -66,6 +67,11 @@ def main(cfg):
             torch.save(videos.to('cpu'), idx_dir / 'videos.pth')
             torch.save(sample.to('cpu'), idx_dir / f'sample_{i}.pth')
             metrics = evaluator(videos, observations, sample)
+            if OmegaConf.select(task_cfg, 'save_metrics', default=False):
+                metrics_out = {key: float(value.item()) for key, value in metrics.items()}
+                with open(idx_dir / f'metrics_{i}.json', 'w', encoding='utf-8') as file:
+                    json.dump(metrics_out, file, indent=2, allow_nan=False)
+                    file.write('\n')
 
             if wandb_cfg.is_wandb:
                 wandb.log({key: value.item() for key, value in metrics.items()})

@@ -1,0 +1,45 @@
+test_idx:
+- 205
+- 199
+- 214
+- 227
+- 252
+- 287
+save_metrics: true
+diffusion_wrapper:
+  name: pixel_st_diffusion
+  vdm_or_path: exps/finegrid_pixel_prior_ep50/models/ema_vdm_0049.pth
+  scheduler_or_path: exps/finegrid_pixel_prior_ep50/models/scheduler.pth
+  video_shape:
+  - 5
+  - 3
+  - 224
+  - 160
+dataset:
+  name: finegrid_video
+  root: /data2/user/zzx/datasets/finegrid_xyz_frames100_v1
+  split: test
+  frames: 5
+forward_operator:
+  name: finegrid
+  mask_path: /data2/user/zzx/STeP/exps/finegrid_recon_obs001/fixed_mask_obs001.npz
+  height: 201
+  width: 151
+  num_visible: 31
+  sigma: 0.0
+sampler:
+  name: ddim_dps
+  num_steps: 500
+  eta: 1.0
+  zeta: 2.5
+  grad_clip_norm: 1.0
+  obs_scale_power: 0.0
+  ref_obs_rms: 1.2949
+  time_travel_steps: 1
+  time_travel_t_min: 200
+  time_travel_t_max: 750
+evaluator:
+  name: finegrid
+  normalizer_path: /data2/user/zzx/datasets/finegrid_xyz_frames100_v1/normalizer.json
+  center_offset: 2
+target_dir: exps/finegrid_pixel_ep50_dps_haz6_obs001

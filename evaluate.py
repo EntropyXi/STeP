@@ -51,4 +51,48 @@ class BlackholeEvaluator:
         # take the maximum value of chi-squared statistics
         metrics = torch.max(results['cphase'], results['logcamp'])
         return {self.main_eval_fn_name: metrics}
-    
+@register_evaluator('finegrid')
+class FineGridEvaluator:
+    def __init__(self, op, normalizer_path, center_offset=2):
+        import json
+        from pathlib import Path
+        import numpy as np
+        self.main_eval_fn_name = 'missing_xyz_relative_l2'
+        self.op = op
+        self.center_offset = center_offset
+        normalizer = json.loads(Path(normalizer_path).read_text(encoding='utf-8'))
+        self.scale = float(normalizer['scale'])
+        if normalizer.get('method') != 'training_xyz_rms' or not np.isfinite(self.scale) or self.scale <= 0:
+            raise ValueError(f'Invalid finegrid normalizer at {normalizer_path}')
+        self.missing_mask = torch.from_numpy(~op.mask)
+
+    def __call__(self, x, y, xhat):
+        if not (torch.isfinite(x).all() and torch.isfinite(y).all() and torch.isfinite(xhat).all()):
+            raise FloatingPointError('Non-finite values encountered in FineGridEvaluator')
+        gt_center = x[0, self.center_offset, :, :self.op.height, :self.op.width].double()
+        est_center = xhat[0, self.center_offset, :, :self.op.height, :self.op.width].double()
+        missing = self.missing_mask.to(x.device)
+
+        gt_xyz_miss = gt_center[:, missing]
+        gt_xyz_norm = torch.linalg.vector_norm(gt_xyz_miss)
+        if gt_xyz_norm == 0:
+            raise ValueError('Ground-truth missing-node XYZ norm is zero')
+        xyz_rel_l2 = torch.linalg.vector_norm(est_center[:, missing] - gt_xyz_miss) / gt_xyz_norm
+
+        gt_z_miss = gt_center[2, missing]
+        gt_z_norm = torch.linalg.vector_norm(gt_z_miss)
+        if gt_z_norm == 0:
+            raise ValueError('Ground-truth missing-node Z norm is zero')
+        z_rel_l2 = torch.linalg.vector_norm(est_center[2, missing] - gt_z_miss) / gt_z_norm
+
+        obs_diff = (self.op(xhat) - y).double()
+        obs_rmse_norm = torch.sqrt(torch.mean(obs_diff ** 2))
+        obs_rmse_phys = obs_rmse_norm * self.scale
+        return {
+            'missing_xyz_relative_l2': xyz_rel_l2.float(),
+            'missing_z_relative_l2': z_rel_l2.float(),
+            'missing_xyz_relative_l2_physical': xyz_rel_l2.float(),
+            'missing_z_relative_l2_physical': z_rel_l2.float(),
+            'obs_rmse_normalized': obs_rmse_norm.float(),
+            'obs_rmse_physical': obs_rmse_phys.float(),
+        }
